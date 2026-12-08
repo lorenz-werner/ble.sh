@@ -1,116 +1,125 @@
-name: nightly build
+name: Approved proxy release
+
 on:
   push:
-    branches:
-      - master
+    branches: [master]
   workflow_dispatch:
+    inputs:
+      upstream_sha:
+        description: Reviewed upstream commit (full 40-character SHA)
+        required: true
+        type: string
+      revision:
+        description: Proxy release revision (increment for rebuilds)
+        required: true
+        default: '1'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: approved-proxy-release
+  cancel-in-progress: false
 
 jobs:
-  build:
+  release:
+    if: github.ref == 'refs/heads/master' && (github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'release: '))
+    runs-on: ubuntu-latest
     permissions:
       contents: write
-    runs-on: ubuntu-latest
     steps:
       - name: Check out
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           submodules: recursive
-      - name: Build
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Determine approved source and version
+        env:
+          REQUESTED_UPSTREAM: ${{ inputs.upstream_sha }}
+          REQUESTED_REVISION: ${{ inputs.revision }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        shell: bash
         run: |
-          date=$(date +'%Y-%m-%d %H:%M:%S')
-          pkgver=nightly-$(date +'%Y%m%d')+$(git rev-parse --short HEAD)
-          echo "blesh_build_date=$date" >> "$GITHUB_ENV"
-          echo "blesh_build_pkgver=$pkgver" >> "$GITHUB_ENV"
-          make FULLVER="0.4.0-nightly"
-          sed -i "s/^_ble_base_repository=.*/_ble_base_repository=release:$pkgver/" "out/ble.sh"
-      - name: Test
-        run: make check
-      - name: Package
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            read -r command upstream revision extra <<< "$COMMIT_MESSAGE"
+            [[ "$command" == release: && -z "$extra" ]]
+          else
+            upstream=$REQUESTED_UPSTREAM
+            revision=$REQUESTED_REVISION
+          fi
+          [[ "$upstream" =~ ^[0-9a-f]{40}$ && "$revision" =~ ^[1-9][0-9]*$ ]]
+          git merge-base --is-ancestor "$upstream" HEAD
+          base_version=$(git show "$upstream:GNUmakefile" | sed -nE 's/^FULLVER[[:space:]]*:=[[:space:]]*([^[:space:]]+).*$/\1/p')
+          [[ "$base_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]
+          [[ "$(git config -f .gitmodules --get submodule.contrib.url)" == "https://github.com/${GITHUB_REPOSITORY_OWNER}/blesh-contrib.git" ]]
+          contrib=$(git -C contrib rev-parse HEAD)
+          [[ "$contrib" == "$(git rev-parse HEAD:contrib)" ]]
+          stamp=$(git show -s --format=%cs HEAD | tr -d '-')
+          version="$base_version.proxy.$stamp.$revision.g${upstream:0:7}"
+          {
+            echo "UPSTREAM_SHA=$upstream"
+            echo "CONTRIB_SHA=$contrib"
+            echo "BASE_VERSION=$base_version"
+            echo "VERSION=$version"
+            echo "TAG=v$version"
+          } >> "$GITHUB_ENV"
+
+      - name: Build and test reviewed source
         run: |
-          make install INSDIR="./ble-${{ env.blesh_build_pkgver }}"
-          tar -cJf "ble-${{ env.blesh_build_pkgver }}.tar.xz" "ble-${{ env.blesh_build_pkgver }}"
-          mv "ble-${{ env.blesh_build_pkgver }}" ble-nightly
-          tar -cJf ble-nightly.tar.xz ble-nightly
-      - name: Release
-        uses: softprops/action-gh-release@v2
-        with:
-          name: nightly ${{ env.blesh_build_date }}
-          files: |
-            ble-nightly.tar.xz
-            ble-${{ env.blesh_build_pkgver }}.tar.xz
-          tag_name: nightly
-          prerelease: true
-          body: |
-            ## Usage
+          make FULLVER="$BASE_VERSION"
+          make check FULLVER="$BASE_VERSION"
 
-            **Prerequisites**
+      - name: Package and enforce controlled updates
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg="ble-$VERSION"
+          make install FULLVER="$BASE_VERSION" INSDIR="./$pkg"
+          script="$pkg/ble.sh"
+          grep -q '^_ble_base_repository=' "$script"
+          grep -q '^_ble_base_repository_url=' "$script"
+          grep -q '^function ble-update/\.impl {' "$script"
+          # Preserve the upstream binary-archive install path, but never allow
+          # the updater to bypass the reviewed, versioned proxy releases.
+          sed -i "s|^_ble_base_repository=.*|_ble_base_repository=release:nightly-proxy-$VERSION|" "$script"
+          sed -i "s|^_ble_base_repository_url=.*|_ble_base_repository_url=https://github.com/$GITHUB_REPOSITORY|" "$script"
+          sed -i '/^function ble-update\/\.impl {/a\  ble/util/print "Automatic updates disabled in the security proxy build. Install an approved versioned release instead." >\&2\n  return 1' "$script"
+          grep -A2 '^function ble-update/\.impl {' "$script" | grep -q 'return 1'
+          bash -n "$script"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          bash "$script" --install "$tmp"
+          test -s "$tmp/blesh/ble.sh"
+          tar -cJf "$pkg.tar.xz" "$pkg"
+          sha256sum "$pkg.tar.xz" > SHA256SUMS
+          {
+            printf 'upstream_version=%s\n' "$BASE_VERSION"
+            printf 'upstream_commit=%s\n' "$UPSTREAM_SHA"
+            printf 'fork_commit=%s\n' "$GITHUB_SHA"
+            printf 'contrib_commit=%s\n' "$CONTRIB_SHA"
+          } > BUILD-INFO.txt
+          {
+            printf 'Versioned distribution from the %s security-proxy fork. Not an official upstream stable release.\n\n' "$GITHUB_REPOSITORY"
+            printf 'Upstream version: %s\n\n' "$BASE_VERSION"
+            printf 'Upstream commit: %s\n\n' "$UPSTREAM_SHA"
+            printf 'Fork commit: %s\n\n' "$GITHUB_SHA"
+            printf 'Contrib commit: %s\n\n' "$CONTRIB_SHA"
+            printf 'Built from source, upstream tests passed, package installation smoke-tested. Automatic self-updates are disabled. Verify SHA256SUMS before installing.\n'
+          } > RELEASE-NOTES.md
 
-            Bash 3.0+ and basic POSIX utilities are required.
-
-            **Download ble-nightly.tar.xz (${{ env.blesh_build_date }})**
-
-            Link kept updated for every nightly build:
-
-            ${{ github.event.repository.html_url }}/releases/download/nightly/ble-nightly.tar.xz
-
-            Permalink to the current nightly build:
-
-            ${{ github.event.repository.html_url }}/releases/download/nightly/ble-${{ env.blesh_build_pkgver }}.tar.xz
-
-            ```bash
-            # DOWNLOAD with wget
-            wget ${{ github.event.repository.html_url }}/releases/download/nightly/ble-nightly.tar.xz
-
-            # DOWNLOAD with curl
-            curl -LO ${{ github.event.repository.html_url }}/releases/download/nightly/ble-nightly.tar.xz
-
-            # DOWNLOAD with wget (this specific nightly build)
-            wget ${{ github.event.repository.html_url }}/releases/download/nightly/ble-${{ env.blesh_build_pkgver }}.tar.xz
-
-            # DOWNLOAD with curl (this specific nightly build)
-            curl -LO ${{ github.event.repository.html_url }}/releases/download/nightly/ble-${{ env.blesh_build_pkgver }}.tar.xz
-            ```
-
-            **Trial & Install**
-
-            ```bash
-            # TRIAL
-            tar xJf ble-nightly.tar.xz
-            source ble-nightly/ble.sh
-
-            # INSTALL (quick)
-            tar xJf ble-nightly.tar.xz
-            bash ble-nightly/ble.sh --install ~/.local/share
-            echo 'source ~/.local/share/blesh' >> ~/.bashrc
-            # Note: After installation, directory ble-nightly can be removed.
-
-            # INSTALL (more robust)
-            tar xJf ble-nightly.tar.xz
-            bash ble-nightly/ble.sh --install ~/.local/share
-            # Add the following line near the top of ~/.bashrc
-            [[ $- == *i* ]] && source ~/.local/share/blesh/ble.sh --attach=none
-            # Add the following line at the end of ~/.bashrc
-            [[ ! ${BLE_VERSION-} ]] || ble-attach
-            # Note: After installation, directory ble-nightly can be removed.
-            ```
-
-            > [!NOTE]
-            > **Old versions**: If you try to install `ble-nightly-20240223+8f0dfe9` or an older version, please directly copy or rename the extracted directory to `~/.local/share/blesh`.  The option `--install` is not implemented.
-  check:
-    needs: build
-    strategy:
-      matrix:
-        os: [macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - name: Check out
-        uses: actions/checkout@v6
-        with:
-          submodules: recursive
-      - name: Install dependencies
-        if: runner.os == 'macOs'
-        run: brew install gawk
-      - name: Build
-        run: make
-      - name: Test
-        run: make check
+      - name: Publish versioned release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" "ble-$VERSION.tar.xz" SHA256SUMS BUILD-INFO.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "ble.sh $VERSION" \
+            --notes-file RELEASE-NOTES.md \
+            --latest
